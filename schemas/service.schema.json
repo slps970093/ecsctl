@@ -49,51 +49,13 @@
         },
         "cpu": {
           "type": "string",
-          "enum": [
-            "256",
-            "512",
-            "1024",
-            "2048",
-            "4096"
-          ],
-          "description": "Task CPU units (256=0.25vCPU, 512=0.5, 1024=1, 2048=2, 4096=4)"
+          "pattern": "^[1-9][0-9]*$",
+          "description": "Task CPU units (256=0.25vCPU, 512=0.5, 1024=1, 2048=2, 4096=4). With launchType FARGATE the value must be one of 256, 512, 1024, 2048, 4096; EC2 accepts any positive integer"
         },
         "memory": {
           "type": "string",
-          "enum": [
-            "512",
-            "1024",
-            "2048",
-            "3072",
-            "4096",
-            "5120",
-            "6144",
-            "7168",
-            "8192",
-            "9216",
-            "10240",
-            "11264",
-            "12288",
-            "13312",
-            "14336",
-            "15360",
-            "16384",
-            "17408",
-            "18432",
-            "19456",
-            "20480",
-            "21504",
-            "22528",
-            "23552",
-            "24576",
-            "25600",
-            "26624",
-            "27648",
-            "28672",
-            "29696",
-            "30720"
-          ],
-          "description": "Task memory in MB (must be valid for chosen cpu)"
+          "pattern": "^[1-9][0-9]*$",
+          "description": "Task memory in MB (must be valid for chosen cpu). With launchType FARGATE the value must be valid for the chosen cpu; EC2 accepts any positive integer"
         },
         "arch": {
           "type": "string",
@@ -112,6 +74,15 @@
           ],
           "default": "FARGATE",
           "description": "Capacity provider"
+        },
+        "launchType": {
+          "type": "string",
+          "enum": [
+            "FARGATE",
+            "EC2"
+          ],
+          "default": "FARGATE",
+          "description": "Where tasks run. EC2 uses the cluster's registered container instances with awsvpc networking. Cannot be combined with capacity: FARGATE_SPOT or assignPublicIp: true"
         },
         "desiredCount": {
           "type": "integer",
@@ -481,6 +452,92 @@
           }
         }
       },
+      "allOf": [
+        {
+          "if": {
+            "not": {
+              "required": [
+                "launchType"
+              ],
+              "properties": {
+                "launchType": {
+                  "const": "EC2"
+                }
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "cpu": {
+                "enum": [
+                  "256",
+                  "512",
+                  "1024",
+                  "2048",
+                  "4096"
+                ]
+              },
+              "memory": {
+                "enum": [
+                  "512",
+                  "1024",
+                  "2048",
+                  "3072",
+                  "4096",
+                  "5120",
+                  "6144",
+                  "7168",
+                  "8192",
+                  "9216",
+                  "10240",
+                  "11264",
+                  "12288",
+                  "13312",
+                  "14336",
+                  "15360",
+                  "16384",
+                  "17408",
+                  "18432",
+                  "19456",
+                  "20480",
+                  "21504",
+                  "22528",
+                  "23552",
+                  "24576",
+                  "25600",
+                  "26624",
+                  "27648",
+                  "28672",
+                  "29696",
+                  "30720"
+                ]
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "required": [
+              "launchType"
+            ],
+            "properties": {
+              "launchType": {
+                "const": "EC2"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "capacity": {
+                "const": "FARGATE"
+              },
+              "assignPublicIp": {
+                "const": false
+              }
+            }
+          }
+        }
+      ],
       "oneOf": [
         {
           "title": "single-container",

@@ -285,6 +285,7 @@ spec:
   memory: "512"
   arch: X86_64              # or ARM64
   capacity: FARGATE_SPOT    # or FARGATE
+  launchType: FARGATE       # or EC2 (see below)
   desiredCount: 1
   execEnabled: true
   port: 80
@@ -301,6 +302,34 @@ spec:
     DB_PASSWORD: arn:aws:secretsmanager:...:secret:my-db
   command: ["sh", "-c", "exec my-app serve"]   # optional: override container command
 ```
+
+### EC2 launch type
+
+By default tasks run on Fargate. Set `launchType: EC2` to run them on the
+container instances already registered to the cluster, with `awsvpc`
+networking:
+
+```yaml
+spec:
+  image: nginx:latest
+  launchType: EC2          # default: FARGATE
+  cpu: "1024"              # any positive integer; not limited to the Fargate table
+  memory: "900"
+  subnets: [subnet-aaa]
+  securityGroups: [sg-xxx]
+```
+
+- ecsctl does not create or scale container instances. The cluster needs
+  registered instances with enough free CPU, memory and ENI slots.
+- `capacity: FARGATE_SPOT` and `assignPublicIp: true` are rejected with `EC2`.
+  A public IP on an EC2 `awsvpc` task depends on the instance and its subnet,
+  so it is not a spec field. Leave both unset.
+- `export` writes `launchType: EC2` for EC2 services and omits the field for
+  Fargate ones. EC2-only volume types (`host`, Docker volumes) are still
+  refused on export.
+- `UpdateService` cannot change a service's launch type. To move an existing
+  service between Fargate and EC2, `ecsctl delete` it and apply again.
+- ASG capacity providers are not supported yet.
 
 ### Ports
 

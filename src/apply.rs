@@ -366,6 +366,11 @@ pub struct Spec {
     pub arch: String,
     #[serde(default = "default_capacity")]
     pub capacity: String,
+    /// `FARGATE` (default) or `EC2`. `EC2` runs the task on the cluster's
+    /// registered container instances with `awsvpc` networking. Omitted on
+    /// export when `FARGATE`, so existing specs round-trip unchanged.
+    #[serde(default = "default_launch_type", skip_serializing_if = "is_fargate")]
+    pub launch_type: String,
     #[serde(default = "default_count")]
     pub desired_count: i32,
     #[serde(default)]
@@ -427,6 +432,12 @@ impl ServiceSpec {
             other => anyhow::bail!("invalid arch '{}': expected X86_64 or ARM64", other),
         }
 
+        // Validate launchType
+        match spec.launch_type.as_str() {
+            "FARGATE" | "EC2" => {}
+            other => anyhow::bail!("invalid launchType '{}': expected FARGATE or EC2", other),
+        }
+        let is_ec2 = spec.launch_type == "EC2";
         // Validate capacity
         match spec.capacity.as_str() {
             "FARGATE" | "FARGATE_SPOT" => {}
@@ -435,7 +446,17 @@ impl ServiceSpec {
                 other
             ),
         }
-
+        if is_ec2 && spec.capacity != "FARGATE" {
+            anyhow::bail!(
+                "capacity '{}' cannot be combined with launchType EC2: capacity selects Fargate pricing and EC2 tasks do not use it (leave capacity unset)",
+                spec.capacity
+            );
+        }
+        if is_ec2 && spec.assign_public_ip {
+            anyhow::bail!(
+                "assignPublicIp is not supported with launchType EC2: a public IP on an EC2 awsvpc task is governed by the container instance and its subnet, not by this flag (remove assignPublicIp)"
+            );
+        }
         // Validate cpu/memory combination
         let cpu: u32 = spec
             .cpu
@@ -445,36 +466,41 @@ impl ServiceSpec {
             .memory
             .parse()
             .context("memory must be a number (e.g. \"512\")")?;
-
-        let valid_mems = VALID_FARGATE_SIZING
-            .iter()
-            .find(|(c, _)| *c == cpu)
-            .map(|(_, m)| *m);
-
-        match valid_mems {
-            None => {
-                let valid_cpus: Vec<_> = VALID_FARGATE_SIZING
-                    .iter()
-                    .map(|(c, _)| c.to_string())
-                    .collect();
-                anyhow::bail!(
-                    "invalid cpu '{}': valid values are {}",
-                    cpu,
-                    valid_cpus.join(", ")
-                );
+        if is_ec2 {
+            // EC2 tasks are not limited to the Fargate size table; the
+            // container instance's capacity is checked by ECS at placement.
+            if cpu == 0 || mem == 0 {
+                anyhow::bail!("cpu and memory must be greater than 0");
             }
-            Some(mems) if !mems.contains(&mem) => {
-                let opts: Vec<_> = mems.iter().map(|m| m.to_string()).collect();
-                anyhow::bail!(
-                    "invalid memory '{}' for cpu '{}': valid values are {}",
-                    mem,
-                    cpu,
-                    opts.join(", ")
-                );
+        } else {
+            let valid_mems = VALID_FARGATE_SIZING
+                .iter()
+                .find(|(c, _)| *c == cpu)
+                .map(|(_, m)| *m);
+            match valid_mems {
+                None => {
+                    let valid_cpus: Vec<_> = VALID_FARGATE_SIZING
+                        .iter()
+                        .map(|(c, _)| c.to_string())
+                        .collect();
+                    anyhow::bail!(
+                        "invalid cpu '{}': valid values are {}",
+                        cpu,
+                        valid_cpus.join(", ")
+                    );
+                }
+                Some(mems) if !mems.contains(&mem) => {
+                    let opts: Vec<_> = mems.iter().map(|m| m.to_string()).collect();
+                    anyhow::bail!(
+                        "invalid memory '{}' for cpu '{}': valid values are {}",
+                        mem,
+                        cpu,
+                        opts.join(", ")
+                    );
+                }
+                _ => {}
             }
-            _ => {}
         }
-
         // Validate desiredCount
         if spec.desired_count < 0 {
             anyhow::bail!("desiredCount must be >= 0");
@@ -872,6 +898,12 @@ fn validate_cross_container_ports(containers: &[ContainerSpec]) -> Result<()> {
 fn default_arch() -> String {
     "X86_64".to_string()
 }
+fn default_launch_type() -> String {
+    "FARGATE".to_string()
+}
+fn is_fargate(s: &String) -> bool {
+    s == "FARGATE"
+}
 fn default_capacity() -> String {
     "FARGATE".to_string()
 }
@@ -1104,7 +1136,11 @@ pub async fn run_from_string(
         .cpu(&spec.spec.cpu)
         .memory(&spec.spec.memory)
         .network_mode(aws_sdk_ecs::types::NetworkMode::Awsvpc)
-        .requires_compatibilities(aws_sdk_ecs::types::Compatibility::Fargate)
+        .requires_compatibilities(if spec.spec.launch_type == "EC2" {
+            aws_sdk_ecs::types::Compatibility::Ec2
+        } else {
+            aws_sdk_ecs::types::Compatibility::Fargate
+        })
         .runtime_platform(
             aws_sdk_ecs::types::RuntimePlatform::builder()
                 .cpu_architecture(spec.spec.arch.as_str().into())
@@ -1230,29 +1266,33 @@ pub async fn run_from_string(
         let subnets = spec.spec.subnets.as_deref().unwrap_or_default();
         let sgs = spec.spec.security_groups.as_deref().unwrap_or_default();
 
-        let assign_ip = if spec.spec.assign_public_ip {
-            aws_sdk_ecs::types::AssignPublicIp::Enabled
-        } else {
-            aws_sdk_ecs::types::AssignPublicIp::Disabled
-        };
-
+        let is_ec2 = spec.spec.launch_type == "EC2";
+        // assignPublicIp is a Fargate-only setting; validate() rejects it for
+        // EC2, and the field is left unset so ECS applies its own default.
+        let mut vpc = aws_sdk_ecs::types::AwsVpcConfiguration::builder()
+            .set_subnets(Some(subnets.iter().map(|s| s.to_string()).collect()))
+            .set_security_groups(Some(sgs.iter().map(|s| s.to_string()).collect()));
+        if !is_ec2 {
+            vpc = vpc.assign_public_ip(if spec.spec.assign_public_ip {
+                aws_sdk_ecs::types::AssignPublicIp::Enabled
+            } else {
+                aws_sdk_ecs::types::AssignPublicIp::Disabled
+            });
+        }
         let net_config = aws_sdk_ecs::types::NetworkConfiguration::builder()
-            .awsvpc_configuration(
-                aws_sdk_ecs::types::AwsVpcConfiguration::builder()
-                    .set_subnets(Some(subnets.iter().map(|s| s.to_string()).collect()))
-                    .set_security_groups(Some(sgs.iter().map(|s| s.to_string()).collect()))
-                    .assign_public_ip(assign_ip)
-                    .build()?,
-            )
+            .awsvpc_configuration(vpc.build()?)
             .build();
-
         let mut create = ecs
             .create_service()
             .cluster(cluster)
             .service_name(service_name)
             .task_definition(task_def_arn)
             .desired_count(spec.spec.desired_count)
-            .launch_type(aws_sdk_ecs::types::LaunchType::Fargate)
+            .launch_type(if is_ec2 {
+                aws_sdk_ecs::types::LaunchType::Ec2
+            } else {
+                aws_sdk_ecs::types::LaunchType::Fargate
+            })
             .network_configuration(net_config)
             .enable_execute_command(spec.spec.exec_enabled);
 
@@ -1401,6 +1441,83 @@ spec:
         let yaml = minimal_yaml().replace("\"512\"", "\"8192\"");
         let spec: ServiceSpec = serde_yaml::from_str(&yaml).unwrap();
         assert!(spec.validate().is_err());
+    }
+
+    fn ec2_spec(extra: &str) -> ServiceSpec {
+        let yaml = minimal_yaml().replace(
+            "cpu: \"256\"",
+            &format!("launchType: EC2\n  cpu: \"256\"{extra}"),
+        );
+        serde_yaml::from_str(&yaml).unwrap()
+    }
+
+    #[test]
+    fn test_launch_type_defaults_to_fargate() {
+        let spec: ServiceSpec = serde_yaml::from_str(minimal_yaml()).unwrap();
+        assert_eq!(spec.spec.launch_type, "FARGATE");
+        // Omitted on serialisation so Fargate exports are unchanged.
+        let out = serde_yaml::to_string(&spec).unwrap();
+        assert!(!out.contains("launchType"), "{out}");
+    }
+
+    #[test]
+    fn test_validate_ec2_ok_and_serialises_launch_type() {
+        let spec = ec2_spec("");
+        assert!(spec.validate().is_ok());
+        let out = serde_yaml::to_string(&spec).unwrap();
+        assert!(out.contains("launchType: EC2"), "{out}");
+    }
+
+    #[test]
+    fn test_validate_ec2_allows_non_fargate_sizing() {
+        let yaml = minimal_yaml()
+            .replace("\"256\"", "\"1024\"")
+            .replace("\"512\"", "\"900\"")
+            .replace("cpu:", "launchType: EC2\n  cpu:");
+        let spec: ServiceSpec = serde_yaml::from_str(&yaml).unwrap();
+        assert!(spec.validate().is_ok());
+        // The same sizing is refused on Fargate.
+        let yaml = minimal_yaml()
+            .replace("\"256\"", "\"1024\"")
+            .replace("\"512\"", "\"900\"");
+        let spec: ServiceSpec = serde_yaml::from_str(&yaml).unwrap();
+        assert!(spec.validate().is_err());
+    }
+
+    #[test]
+    fn test_validate_ec2_rejects_zero_sizing() {
+        let yaml = minimal_yaml()
+            .replace("\"256\"", "\"0\"")
+            .replace("cpu:", "launchType: EC2\n  cpu:");
+        let spec: ServiceSpec = serde_yaml::from_str(&yaml).unwrap();
+        assert!(spec.validate().is_err());
+    }
+
+    #[test]
+    fn test_validate_ec2_rejects_fargate_spot() {
+        let err = ec2_spec("\n  capacity: FARGATE_SPOT")
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("launchType EC2"), "{err}");
+    }
+
+    #[test]
+    fn test_validate_ec2_rejects_assign_public_ip() {
+        let err = ec2_spec("\n  assignPublicIp: true")
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("assignPublicIp"), "{err}");
+        assert!(ec2_spec("\n  assignPublicIp: false").validate().is_ok());
+    }
+
+    #[test]
+    fn test_validate_invalid_launch_type() {
+        let yaml = minimal_yaml().replace("cpu:", "launchType: EXTERNAL\n  cpu:");
+        let spec: ServiceSpec = serde_yaml::from_str(&yaml).unwrap();
+        let err = spec.validate().unwrap_err().to_string();
+        assert!(err.contains("invalid launchType"), "{err}");
     }
 
     #[test]

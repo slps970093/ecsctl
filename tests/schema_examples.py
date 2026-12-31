@@ -248,6 +248,66 @@ spec:
 """,
     ),
     (
+        "launchType EC2 with a cpu/memory pair outside the Fargate table",
+        True,
+        """
+apiVersion: ecsctl/v1
+kind: Service
+metadata: {name: app, cluster: prod}
+spec: {image: nginx:latest, launchType: EC2, cpu: "1024", memory: "900"}
+""",
+    ),
+    (
+        "launchType FARGATE stated explicitly",
+        True,
+        """
+apiVersion: ecsctl/v1
+kind: Service
+metadata: {name: app, cluster: prod}
+spec: {image: nginx:latest, launchType: FARGATE, cpu: "256", memory: "512"}
+""",
+    ),
+    (
+        "launchType EC2 with capacity FARGATE_SPOT",
+        False,
+        """
+apiVersion: ecsctl/v1
+kind: Service
+metadata: {name: app, cluster: prod}
+spec: {image: nginx:latest, launchType: EC2, capacity: FARGATE_SPOT, cpu: "256", memory: "512"}
+""",
+    ),
+    (
+        "launchType EC2 with assignPublicIp true",
+        False,
+        """
+apiVersion: ecsctl/v1
+kind: Service
+metadata: {name: app, cluster: prod}
+spec: {image: nginx:latest, launchType: EC2, assignPublicIp: true, cpu: "256", memory: "512"}
+""",
+    ),
+    (
+        "launchType outside FARGATE and EC2",
+        False,
+        """
+apiVersion: ecsctl/v1
+kind: Service
+metadata: {name: app, cluster: prod}
+spec: {image: nginx:latest, launchType: EXTERNAL, cpu: "256", memory: "512"}
+""",
+    ),
+    (
+        "non-numeric cpu",
+        False,
+        """
+apiVersion: ecsctl/v1
+kind: Service
+metadata: {name: app, cluster: prod}
+spec: {image: nginx:latest, cpu: "abc", memory: "512"}
+""",
+    ),
+    (
         "neither image nor containers",
         False,
         """

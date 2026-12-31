@@ -381,6 +381,16 @@ async fn build_spec(
         .unwrap_or("FARGATE")
         .to_string();
 
+    // launchType is only set on services created with a launch type; services
+    // on a capacity provider strategy report none and stay FARGATE.
+    let launch_type = match svc.launch_type() {
+        Some(aws_sdk_ecs::types::LaunchType::Ec2) => "EC2".to_string(),
+        _ => "FARGATE".to_string(),
+    };
+    // assignPublicIp is Fargate-only (apply rejects it with launchType EC2), so
+    // an EC2 service always exports it as false instead of echoing a value
+    // that would not mean the same thing.
+    let assign_public_ip = assign_public_ip && launch_type != "EC2";
     // Get task definition
     let td_resp = ecs
         .describe_task_definition()
@@ -594,6 +604,7 @@ async fn build_spec(
             memory,
             arch,
             capacity,
+            launch_type,
             desired_count,
             exec_enabled,
             env,
@@ -794,6 +805,7 @@ mod tests {
                 memory: "2048".to_string(),
                 arch: "X86_64".to_string(),
                 capacity: "FARGATE".to_string(),
+                launch_type: "FARGATE".to_string(),
                 desired_count: 1,
                 exec_enabled: false,
                 env: HashMap::new(),
@@ -1192,6 +1204,7 @@ mod tests {
                 memory: "1024".to_string(),
                 arch: "X86_64".to_string(),
                 capacity: "FARGATE".to_string(),
+                launch_type: "FARGATE".to_string(),
                 desired_count: 1,
                 exec_enabled: false,
                 env: HashMap::new(),
